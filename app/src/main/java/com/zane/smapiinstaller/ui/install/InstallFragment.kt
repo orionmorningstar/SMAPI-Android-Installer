@@ -244,11 +244,15 @@ class InstallFragment : Fragment() {
                 )
 
                 // 5.1 解压base_2.apk的assets/Content到StardewValley/Content
-                val base2Apk = paths.first.find { it.endsWith("base_2.apk") }
+                val base2Apk = paths.first.find { path ->
+                    java.util.zip.ZipFile(path).use { zip ->
+                        zip.entries().asSequence().any { it.name.startsWith("assets/Content/") }
+                    }
+                }
                 if (base2Apk != null) {
                     extractContentFromBase2(File(base2Apk), stadewValleyBasePath)
                 } else {
-                    Log.w("SMAPI", "base_2.apk not found, skipping content extraction")
+                    Log.w("SMAPI", "assets/Content not found, skipping content extraction")
                 }
 
                 // 5.2 解压assets/smapi文件夹到smapi-internal
@@ -421,49 +425,90 @@ class InstallFragment : Fragment() {
      */
     private fun extractDllsFromBaseApk(baseApk: File, targetDir: File): Boolean {
         return try {
-            // 临时目录用于提取blob文件
-            val tempDir = File.createTempFile("dll_extract", null)
-            tempDir.delete()
-            tempDir.mkdirs()
-
-            // 提取manifest和blob文件
-            val manifestEntry = "assemblies/assemblies.manifest"
-            val blobEntry = "assemblies/assemblies.blob"
-
-            val manifestFile = File(tempDir, "assemblies.manifest")
-            val blobFile = File(tempDir, "assemblies.blob")
-
-            ZipUtil.unpackEntry(baseApk, manifestEntry, manifestFile)
-            ZipUtil.unpackEntry(baseApk, blobEntry, blobFile)
-
-            if (!manifestFile.exists() || !blobFile.exists()) {
-                return false
-            }
-
-            // 解压所有DLL
-            val dlls = ZipUtils.unpackXABA(manifestFile.readBytes(), blobFile.readBytes())
-
-            // 保存需要的DLL文件
-            val requiredDlls = listOf(
+            // .NET Android (game 1.6): assemblies are inside lib/<abi>/libassemblies.<abi>.blob.so
+            val blob = ZipUtil.unpackEntry(baseApk, "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so")
+                ?: return false
+            val required = setOf(
                 "MonoGame.Framework.dll",
                 "StardewValley.dll",
                 "StardewValley.GameData.dll"
             )
-
-            requiredDlls.forEach { dllName ->
-                dlls[dllName]?.let { bytes ->
-                    File(targetDir, dllName).writeBytes(bytes)
-                }
-            }
-
-            // 清理临时文件
-            tempDir.deleteRecursively()
-
-            true
+            val found = readAssemblyStore(blob, required)
+            found.forEach { (name, bytes) -> File(targetDir, name).writeBytes(bytes) }
+            found.keys.containsAll(required)
         } catch (e: Exception) {
             Log.e("SMAPI", "Failed to extract DLLs", e)
             false
         }
+    }
+
+    private fun readAssemblyStore(data: ByteArray, wanted: Set<String>): Map<String, ByteArray> {
+        val buf = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        // The store is wrapped in an ELF file: locate its "XABA" header
+        var start = -1
+        for (i in 0..data.size - 20) {
+            if (buf.getInt(i) == 0x41424158 && (buf.getInt(i + 4) and 0xFFFF) in 2..3) {
+                start = i
+                break
+            }
+        }
+        require(start >= 0) { "Assembly store header not found" }
+
+        val entryCount = buf.getInt(start + 8)
+        val indexSize = buf.getInt(start + 16)
+        val descriptors = start + 20 + indexSize
+        var namePos = descriptors + entryCount * 28
+        val result = HashMap<String, ByteArray>()
+
+        for (i in 0 until entryCount) {
+            val length = buf.getInt(namePos)
+            val name = String(data, namePos + 4, length, StandardCharsets.UTF_8)
+            namePos += 4 + length
+            if (name !in wanted) continue
+
+            val descriptor = descriptors + i * 28
+            val offset = start + buf.getInt(descriptor + 4)
+            val size = buf.getInt(descriptor + 8)
+            result[name] = if (buf.getInt(offset) == 0x5A4C4158) { // "XALZ"
+                lz4Decompress(data, offset + 12, offset + size, buf.getInt(offset + 8))
+            } else {
+                data.copyOfRange(offset, offset + size)
+            }
+        }
+        return result
+    }
+
+    private fun lz4Decompress(src: ByteArray, from: Int, end: Int, outSize: Int): ByteArray {
+        val out = ByteArray(outSize)
+        var i = from
+        var o = 0
+        fun readLength(base: Int): Int {
+            var length = base
+            if (base == 15) {
+                do {
+                    val b = src[i++].toInt() and 0xFF
+                    length += b
+                } while (b == 255)
+            }
+            return length
+        }
+        while (i < end) {
+            val token = src[i++].toInt() and 0xFF
+            val literals = readLength(token shr 4)
+            System.arraycopy(src, i, out, o, literals)
+            i += literals
+            o += literals
+            if (i >= end) break
+            val back = (src[i].toInt() and 0xFF) or ((src[i + 1].toInt() and 0xFF) shl 8)
+            i += 2
+            val match = readLength(token and 15) + 4
+            repeat(match) {
+                out[o] = out[o - back]
+                o++
+            }
+        }
+        check(o == outSize) { "LZ4 size mismatch" }
+        return out
     }
 
 
