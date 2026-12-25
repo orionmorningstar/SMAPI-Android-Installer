@@ -226,7 +226,7 @@ class InstallFragment : Fragment() {
                 if (!assembliesDir.exists()) {
                     assembliesDir.mkdirs()
                 }
-                if (!extractDllsFromBaseApk(File(base0Apk), assembliesDir)) {
+                if (!extractDllsFromApks(paths.first.map { File(it) }, assembliesDir)) {
                     DialogUtils.showAlertDialog(
                         binding.root,
                         R.string.error,
@@ -434,11 +434,14 @@ class InstallFragment : Fragment() {
     /**
      * 从base APK提取指定DLL文件
      */
-    private fun extractDllsFromBaseApk(baseApk: File, targetDir: File): Boolean {
+    private fun extractDllsFromApks(apks: List<File>, targetDir: File): Boolean {
         return try {
-            // .NET Android (game 1.6): assemblies are inside lib/<abi>/libassemblies.<abi>.blob.so
-            val blob = ZipUtil.unpackEntry(baseApk, "lib/arm64-v8a/libassemblies.arm64-v8a.blob.so")
-                ?: return false
+            // .NET Android (game 1.6): the blob can be in any APK part, 64-bit or 32-bit
+            val blob = listOf("arm64-v8a", "armeabi-v7a").firstNotNullOfOrNull { abi ->
+                apks.firstNotNullOfOrNull { apk ->
+                    ZipUtil.unpackEntry(apk, "lib/$abi/libassemblies.$abi.blob.so")
+                }
+            } ?: return false
             val required = setOf(
                 "MonoGame.Framework.dll",
                 "StardewValley.dll",
