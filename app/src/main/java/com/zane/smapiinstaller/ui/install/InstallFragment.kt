@@ -447,8 +447,14 @@ class InstallFragment : Fragment() {
                 "StardewValley.dll",
                 "StardewValley.GameData.dll"
             )
-            val found = readAssemblyStore(blob, required)
-            found.forEach { (name, bytes) -> File(targetDir, name).writeBytes(bytes) }
+            // Also take any other DLL the template does not already have (e.g. LicensingServiceHelper)
+            val bundled = targetDir.walk().filter { it.isFile }.map { it.name }.toSet()
+            val found = readAssemblyStore(blob) { it in required || it.substringAfterLast('/') !in bundled }
+            found.forEach { (name, bytes) ->
+                val target = File(targetDir, name)
+                target.parentFile?.mkdirs()
+                target.writeBytes(bytes)
+            }
             found.keys.containsAll(required)
         } catch (e: Exception) {
             Log.e("SMAPI", "Failed to extract DLLs", e)
@@ -456,7 +462,7 @@ class InstallFragment : Fragment() {
         }
     }
 
-    private fun readAssemblyStore(data: ByteArray, wanted: Set<String>): Map<String, ByteArray> {
+    private fun readAssemblyStore(data: ByteArray, wanted: (String) -> Boolean): Map<String, ByteArray> {
         val buf = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         // The store is wrapped in an ELF file: locate its "XABA" header
         var start = -1
@@ -478,7 +484,7 @@ class InstallFragment : Fragment() {
             val length = buf.getInt(namePos)
             val name = String(data, namePos + 4, length, StandardCharsets.UTF_8)
             namePos += 4 + length
-            if (name !in wanted) continue
+            if (!wanted(name)) continue
 
             val descriptor = descriptors + i * 28
             val offset = start + buf.getInt(descriptor + 4)
