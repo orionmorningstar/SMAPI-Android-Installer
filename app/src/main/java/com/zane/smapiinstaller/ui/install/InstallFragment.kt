@@ -82,6 +82,17 @@ class InstallFragment : Fragment() {
             }
         } catch (ignored: IOException) {
         }
+        // Save any crash to SMAPI Installer/crash.txt
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            try {
+                val logDir = File(FileUtils.stadewValleyBasePath + "/SMAPI Installer/")
+                logDir.mkdirs()
+                File(logDir, "crash.txt").writeText(Log.getStackTraceString(error))
+            } catch (ignored: Throwable) {
+            }
+            previousHandler?.uncaughtException(thread, error)
+        }
         binding.buttonInstall.setOnClickListener { install() }
         binding.buttonAdvInitial.setOnClickListener { initialLogic() }
         binding.buttonAdvInstall.setOnClickListener { installLogic(true) }
